@@ -2,17 +2,137 @@
 
 目标：沿真实调用链理解 Pi 如何从 CLI 启动并创建 `AgentSession`，为后续设计 Multi-Agent Coding Agent 打基础。
 
-## 调用链总览
+## 最终复习：用自己的话串起 Week 1
+
+### 完整主链路
 
 ```text
-cli.ts
-  → main.ts：main(...)
-  → main.ts：createAgentSessionRuntime(...)
-  → main.ts：createRuntime(...)
-  → agent-session-services.ts：createAgentSessionFromServices(...)
-  → sdk.ts：createAgentSession(...)
-  → sdk.ts：new AgentSession(...)
+用户输入 pi
+    ↓
+cli.ts → main(args)
+    ↓
+判断是管理命令，还是准备使用 Agent
+    ↓
+parseArgs → parsed
+    ↓
+resolveAppMode → appMode
+    ↓
+确定项目目录、全局目录和 sessionDir
+    ↓
+createSessionManager → 目标 sessionManager
+    ↓
+定义 createRuntime
+    ↓
+createAgentSessionRuntime 调用 createRuntime
+    ├─ 判断项目信任
+    ├─ createAgentSessionServices → services
+    ├─ buildSessionOptions → sessionOptions 等
+    └─ createAgentSessionFromServices
+            ↓
+        sdk.createAgentSession
+            ├─ 复用或补齐基础对象
+            ├─ 确定模型、思考等级、工具
+            ├─ 准备模型请求与消息处理函数
+            ├─ new Agent
+            └─ new AgentSession
+            ↓
+        返回 created
+    ↓
+createRuntime 合并 created、services、diagnostics
+    ↓
+new AgentSessionRuntime → runtime
+    ↓
+整理首次任务、检查启动问题
+    ↓
+按 appMode 正式启动
 ```
+
+### 1. 先确定用户启动 Pi 的目的
+
+用户在终端输入 pi，不一定是想和 Agent 对话。也可能只是要检查模型认证信息、安装或更新 Pi、管理配置或者管理 MCP 服务。
+
+命中这类管理命令时，Pi 执行相应操作后结束。普通任务继续由 parseArgs 拆解命令行参数。
+
+例如输入 pi --model gpt-5 --tools read,write "帮我检查代码"，Pi 会分别取得模型、工具名单和任务文字。解析过程中生成的 diagnostics 用来记录错误或警告。diagnostics 是 Pi 检查后产生的数据，用户没有直接传入这份问题清单。
+
+main 根据解析结果处理参数错误、版本查询和会话导出等分支。
+
+### 2. 决定用户准备怎样使用 Agent
+
+Pi 根据参数以及输入、输出是否连接终端，确定 appMode。
+
+| 模式 | 用户想做什么 |
+| --- | --- |
+| interactive | 在终端与 Agent 持续对话 |
+| print | 执行一次任务并输出文本 |
+| json | 执行一次任务并输出结构化事件 |
+| rpc | 由外部程序持续发送命令、接收响应和事件 |
+
+普通管道输入可以作为一次任务读取；RPC 的 stdin 用于协议命令。非交互模式还需要保护 stdout 中的正式结果，避免混入普通日志。
+
+### 3. 确定在哪个项目、哪段会话中工作
+
+| 字段 | 意义 |
+| --- | --- |
+| cwd | 当前项目目录，恢复其他项目的会话后可能变化 |
+| agentDir | Pi 共用的全局设置和数据目录 |
+| sessionDir | 存放或查找 session 文件的目录 |
+
+sessionDir 按命令行指定、PI_SESSION_DIR、设置中的默认值依次选择。有了存放目录，再根据用户参数选择新建、继续最近、恢复指定会话、复制历史或使用内存会话。
+
+这一阶段得到 sessionManager，它负责管理目标会话的历史和文件，并提供目标 cwd。真正能开展 Agent 对话的 AgentSession 会在后面的 SDK 装配阶段创建。恢复旧会话是在使用它已有的历史；fork 会基于历史创建另一段会话。
+
+### 4. 创建会话所需的运行内容
+
+main 定义可重复调用的 createRuntime，再将它和目标会话资料交给 createAgentSessionRuntime 执行。
+
+createRuntime 首先检查项目是否可信，因为项目中的设置、扩展、skills、提示词等受信任控制的内容可能影响 Agent 行为。需要确认信任时先限制项目设置的读取，再通过资源加载阶段完成信任确认。
+
+接着 createAgentSessionServices 准备基础服务，包括 SettingsManager、ModelRuntime、ResourceLoader。它会读取设置、准备模型与认证信息、加载资源、处理扩展申请注册的 Provider 和模型、校验扩展参数，并返回 services 和诊断信息。
+
+基础服务完成后，buildSessionOptions 根据用户参数、可用模型、历史状态和设置，计算本次会话的具体选项并收集错误或警告。
+
+现在两类资料都齐了：
+
+- services 提供基础服务以及相关数据。
+- sessionOptions 提供本次会话的模型、工具、思考等级等选项。
+
+createAgentSessionFromServices 将这些资料与 sessionManager 一起传递给 SDK。SDK 中定义了真正创建 Agent 和 AgentSession 的函数，因此 CLI 和其他调用者可以共用同一套创建逻辑。
+
+### 5. SDK 装配 Agent 和 AgentSession
+
+SDK 先复用已有的服务，缺少的对象才使用默认创建方法补齐，然后取出当前会话已有的历史状态。
+
+- 模型：优先使用明确传入的模型，否则尝试恢复旧会话模型，失败后根据设置和可用模型选择。
+- 思考等级：优先使用明确传入的等级，再考虑旧会话记录、模型专属设置和默认值。旧会话缺少历史等级记录时取默认值，最终还要限制在模型支持的范围内，无模型时设为 off。
+- 工具：结合用户指定、默认工具、增删和排除要求，计算允许使用的工具范围与初始启用名单。
+- 请求及消息处理：准备 streamFn、消息转换和扩展回调，之后 Agent 真正运行时才执行。缓存预热和 Provider 内部细节暂浅看。
+
+然后 new Agent，将模型、思考等级、历史消息以及这些函数交给 Agent。再 new AgentSession，将 Agent 和历史管理、服务、工具配置等组织为一个能管理对话的对象。
+
+SDK 返回 created，其中包含 session、extensionsResult 和可选的 modelFallbackMessage。
+
+### 6. 创建 Runtime，管理当前会话
+
+createRuntime 将 created 与之前的 services、diagnostics 合并作为 result 返回。createAgentSessionRuntime 再根据结果创建 AgentSessionRuntime。
+
+三个对象的职责需要分清：
+
+| 对象 | 职责 |
+| --- | --- |
+| Agent | 执行模型请求和工具循环 |
+| AgentSession | 管理当前对话及其运行依赖，内部使用 Agent |
+| AgentSessionRuntime | 保存当前 AgentSession、配套服务和创建函数，负责会话切换 |
+
+以后 new、resume、fork、import 都可以复用 createRuntime 来准备目标会话的运行内容。切换时扩展有机会取消操作。正常替换过程会收尾旧会话，创建新内容，通过 apply 替换现有 runtime 中的 session 和 services，再重新绑定界面。内存 fork 在收尾旧会话后准备分支。
+
+### 7. 完成启动，进入运行模式
+
+main 拿到 runtime 后，整理启动时的首次任务文字和图片，检查前面收集的诊断信息。存在运行时创建错误时退出，非交互模式缺少模型也会报错。
+
+准备完成后，根据 appMode 启动终端聊天、一次性文本或 JSON 输出，或者 RPC 服务。四种模式使用已有 runtime。
+
+到这里，第一周的启动与装配主链路就完成了。认证、资源加载内部、模型协议、工具执行和历史持久化等内部实现留待相应周深入。
 
 ## Day 1：CLI 入口
 
